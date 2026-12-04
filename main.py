@@ -4,13 +4,14 @@ import base64
 import tempfile
 import shutil
 from urllib.parse import urlparse, parse_qs
+import httpx
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 import yt_dlp
 
-app = FastAPI(title="PulseMusic API", version="1.4")
+app = FastAPI(title="PulseMusic API", version="1.5")
 
 app.add_middleware(
     CORSMiddleware,
@@ -21,6 +22,22 @@ app.add_middleware(
 )
 
 COOKIE_PATH = "/tmp/yt_cookies.txt"
+
+# Daftar instance Cobalt API publik (bisa ditambah lewat env COBALT_API_URLS dipisah koma)
+DEFAULT_COBALT_INSTANCES = [
+    "https://api.cobalt.tools",
+    "https://cobalt-api.kwiatekmiki.com",
+    "https://cobalt-backend.canine.tools",
+]
+
+
+def get_cobalt_instances() -> list[str]:
+    custom = os.environ.get("COBALT_API_URLS", "").strip()
+    if custom:
+        urls = [u.strip().rstrip("/") for u in custom.split(",") if u.strip()]
+        if urls:
+            return urls
+    return DEFAULT_COBALT_INSTANCES
 
 
 def load_cookies() -> bool:
@@ -42,11 +59,6 @@ def get_base_ydl_opts(cookies_ready: bool) -> dict:
         "no_warnings": True,
         "nocheckcertificate": True,
         "geo_bypass": True,
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["web", "mweb", "tv_embedded", "android"],
-            }
-        },
     }
     if cookies_ready and os.path.exists(COOKIE_PATH):
         opts["cookiefile"] = COOKIE_PATH
@@ -73,13 +85,60 @@ def normalize_target(url: str | None = None, video_id: str | None = None) -> tup
     raise HTTPException(status_code=400, detail="Parameter url atau video_id wajib diisi")
 
 
+async def download_via_cobalt(target_url: str, temp_dir: str, fallback_name: str) -> str:
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36",
+    }
+    payload = {
+        "url": target_url,
+        "downloadMode": "audio",
+        "audioFormat": "mp3",
+        "audioBitrate": "320",
+    }
+
+    last_err = "Semua instance Cobalt gagal merespons"
+    async with httpx.AsyncClient(timeout=45.0, follow_redirects=True) as client:
+        for base_url in get_cobalt_instances():
+            try:
+                resp = await client.post(f"{base_url}/", json=payload, headers=headers)
+                if resp.status_code not in (200, 201):
+                    last_err = f"{base_url} HTTP {resp.status_code}: {resp.text[:160]}"
+                    continue
+
+                data = resp.json()
+                status = data.get("status")
+                media_url = data.get("url")
+                filename = data.get("filename") or f"{fallback_name}.mp3"
+
+                if status in ("tunnel", "redirect", "stream") and media_url:
+                    audio_resp = await client.get(media_url, headers={"User-Agent": headers["User-Agent"]})
+                    if audio_resp.status_code in (200, 206) and len(audio_resp.content) > 1024:
+                        safe_name = re.sub(r'[\\/:*?"<>|]', "_", filename)
+                        if not safe_name.lower().endswith((".mp3", ".m4a", ".ogg", ".opus", ".webm")):
+                            safe_name += ".mp3"
+                        out_path = os.path.join(temp_dir, safe_name)
+                        with open(out_path, "wb") as f:
+                            f.write(audio_resp.content)
+                        return out_path
+                    last_err = f"{base_url} gagal mengunduh stream media (HTTP {audio_resp.status_code})"
+                else:
+                    last_err = f"{base_url} status={status}: {data.get('error') or data}"
+            except Exception as e:
+                last_err = f"{base_url} error: {str(e)}"
+
+    raise RuntimeError(last_err)
+
+
 @app.get("/")
 def root():
     cookies_ready = load_cookies()
     return {
         "status": "ok",
-        "service": "PulseMusic API v1.4",
+        "service": "PulseMusic API v1.5",
         "cookies_loaded": cookies_ready,
+        "cobalt_fallback": True,
     }
 
 
@@ -120,7 +179,7 @@ def _resolve_stream(url: str | None = None, video_id: str | None = None):
     vid, target_url = normalize_target(url=url, video_id=video_id)
     cookies_ready = load_cookies()
     ydl_opts = get_base_ydl_opts(cookies_ready)
-    ydl_opts["format"] = "bestaudio/best"
+    ydl_opts["format"] = "ba/b"
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -155,49 +214,64 @@ def stream_path(video_id: str):
     return _resolve_stream(video_id=video_id)
 
 
-def _perform_download(url: str | None = None, video_id: str | None = None):
-    _, target_url = normalize_target(url=url, video_id=video_id)
+async def _perform_download(url: str | None = None, video_id: str | None = None):
+    vid, target_url = normalize_target(url=url, video_id=video_id)
     cookies_ready = load_cookies()
     temp_dir = tempfile.mkdtemp(prefix="pulsemusic_")
     out_tmpl = os.path.join(temp_dir, "%(title)s.%(ext)s")
 
     ydl_opts = get_base_ydl_opts(cookies_ready)
     ydl_opts.update({
-        "format": "bestaudio[ext=m4a]/bestaudio/best",
+        "format": "ba/b",
         "outtmpl": out_tmpl,
         "noplaylist": True,
     })
 
+    ytdlp_error = None
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(target_url, download=True)
             downloaded_file = ydl.prepare_filename(info)
             if not os.path.exists(downloaded_file):
                 files = os.listdir(temp_dir)
-                if not files:
-                    raise HTTPException(status_code=500, detail="File hasil unduhan tidak ditemukan")
-                downloaded_file = os.path.join(temp_dir, files[0])
+                if files:
+                    downloaded_file = os.path.join(temp_dir, files[0])
 
-            filename = os.path.basename(downloaded_file)
-            return FileResponse(
-                path=downloaded_file,
-                filename=filename,
-                media_type="application/octet-stream",
-                background=BackgroundTask(shutil.rmtree, temp_dir, ignore_errors=True),
-            )
-    except HTTPException:
-        shutil.rmtree(temp_dir, ignore_errors=True)
-        raise
+            if os.path.exists(downloaded_file) and os.path.getsize(downloaded_file) > 0:
+                filename = os.path.basename(downloaded_file)
+                return FileResponse(
+                    path=downloaded_file,
+                    filename=filename,
+                    media_type="application/octet-stream",
+                    background=BackgroundTask(shutil.rmtree, temp_dir, ignore_errors=True),
+                )
+            ytdlp_error = "File yt-dlp kosong"
     except Exception as e:
+        ytdlp_error = str(e)
+
+    # Fallback otomatis ke Cobalt API (konversi MP3 320kbps) jika yt-dlp gagal
+    try:
+        cobalt_file = await download_via_cobalt(target_url, temp_dir, vid)
+        filename = os.path.basename(cobalt_file)
+        return FileResponse(
+            path=cobalt_file,
+            filename=filename,
+            media_type="audio/mpeg",
+            background=BackgroundTask(shutil.rmtree, temp_dir, ignore_errors=True),
+        )
+    except Exception as cobalt_err:
         shutil.rmtree(temp_dir, ignore_errors=True)
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(
+            status_code=500,
+            detail=f"yt-dlp gagal ({ytdlp_error}) | Cobalt MP3 fallback gagal ({cobalt_err})",
+        )
 
 
 @app.get("/download")
-def download_query(url: str | None = Query(default=None), video_id: str | None = Query(default=None)):
-    return _perform_download(url=url, video_id=video_id)
+async def download_query(url: str | None = Query(default=None), video_id: str | None = Query(default=None)):
+    return await _perform_download(url=url, video_id=video_id)
 
 
 @app.get("/download/{video_id}")
-def download_path(video_id: str):
-    return _perform_download(video_id=video_id)
+async def download_path(video_id: str):
+    return await _perform_download(video_id=video_id)
