@@ -1,16 +1,13 @@
-import base64
-import json
 import os
+import base64
 import tempfile
-import urllib.parse
-import urllib.request
-from urllib.parse import quote
+import shutil
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 import yt_dlp
 
-app = FastAPI(title="PulseMusic API", version="1.2.0")
+app = FastAPI(title="PulseMusic API", version="1.3")
 
 app.add_middleware(
     CORSMiddleware,
@@ -20,235 +17,145 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-DOWNLOAD_DIR = os.getenv("DOWNLOAD_DIR", "/tmp/pulsemusic_downloads")
-os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-
-COOKIES_PATH = os.path.join(tempfile.gettempdir(), "yt_cookies.txt")
+COOKIE_PATH = "/tmp/yt_cookies.txt"
 
 
-def get_cookiefile():
-    if os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 0:
-        return "cookies.txt"
-    b64 = os.getenv("YT_COOKIES_BASE64", "").strip()
-    if b64:
-        try:
-            with open(COOKIES_PATH, "wb") as f:
-                f.write(base64.b64decode(b64))
-            return COOKIES_PATH
-        except Exception:
-            pass
-    raw_txt = os.getenv("YT_COOKIES_TXT", "").strip()
-    if raw_txt:
-        with open(COOKIES_PATH, "w", encoding="utf-8") as f:
-            f.write(raw_txt)
-        return COOKIES_PATH
-    return None
+def load_cookies() -> bool:
+    b64_data = os.environ.get("YT_COOKIES_BASE64", "").strip()
+    if not b64_data:
+        return False
+    try:
+        decoded = base64.b64decode(b64_data)
+        with open(COOKIE_PATH, "wb") as f:
+            f.write(decoded)
+        return os.path.exists(COOKIE_PATH) and os.path.getsize(COOKIE_PATH) > 0
+    except Exception:
+        return False
 
 
-def build_ydl_opts(client_mode: str = "tv_embedded"):
+def get_base_ydl_opts(cookies_ready: bool) -> dict:
     opts = {
         "quiet": True,
         "no_warnings": True,
         "nocheckcertificate": True,
+        "geo_bypass": True,
         "extractor_args": {
             "youtube": {
-                "player_client": [client_mode],
+                "player_client": ["web", "mweb", "tv_embedded", "android"],
             }
         },
-        "http_headers": {
-            "User-Agent": (
-                "Mozilla/5.0 (SMART-TV; LINUX; Tizen 7.0) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "SamsungBrowser/6.0 TV Safari/537.36"
-            ),
-            "Accept-Language": "en-US,en;q=0.9",
-        },
     }
-    cookiefile = get_cookiefile()
-    if cookiefile:
-        opts["cookiefile"] = cookiefile
+    if cookies_ready and os.path.exists(COOKIE_PATH):
+        opts["cookiefile"] = COOKIE_PATH
     return opts
 
 
-def extract_video_id(url: str) -> str:
-    try:
-        parsed = urllib.parse.urlparse(url)
-        qs = urllib.parse.parse_qs(parsed.query)
-        if "v" in qs and qs["v"]:
-            return qs["v"][0]
-        if parsed.netloc.endswith("youtu.be"):
-            return parsed.path.lstrip("/")
-    except Exception:
-        pass
-    return ""
-
-
-def fetch_via_piped_or_invidious(url: str):
-    """Fallback resolver via public Piped / Invidious audio stream APIs when YouTube blocks datacenter IP."""
-    vid = extract_video_id(url)
-    if not vid:
-        return None
-    piped_instances = [
-        "https://pipedapi.kavin.rocks",
-        "https://pipedapi.adminforge.de",
-        "https://pipedapi-libre.kavin.rocks",
-    ]
-    for base in piped_instances:
-        try:
-            req = urllib.request.Request(
-                f"{base}/streams/{vid}",
-                headers={"User-Agent": "PulseMusicAPI/1.2"},
-            )
-            with urllib.request.urlopen(req, timeout=12) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                audio_streams = data.get("audioStreams") or []
-                audio_streams = [
-                    s for s in audio_streams
-                    if s.get("url") and not s.get("url", "").endswith(".m3u8")
-                ]
-                if audio_streams:
-                    audio_streams.sort(key=lambda s: int(s.get("bitrate") or 0), reverse=True)
-                    chosen = audio_streams[0]
-                    ext = ".m4a" if "mp4" in str(chosen.get("mimeType", "")).lower() else ".webm"
-                    return {
-                        "url": chosen["url"],
-                        "title": data.get("title") or vid,
-                        "ext": ext,
-                    }
-        except Exception:
-            continue
-    return None
-
-
 @app.get("/")
-def health():
+def root():
+    cookies_ready = load_cookies()
     return {
         "status": "ok",
-        "service": "PulseMusic API v1.2",
-        "cookies_loaded": bool(get_cookiefile()),
+        "service": "PulseMusic API v1.3",
+        "cookies_loaded": cookies_ready,
     }
 
 
 @app.get("/search")
-def search(q: str = Query(..., min_length=1), limit: int = Query(12, ge=1, le=25)):
-    ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "extract_flat": True,
-        "skip_download": True,
-    }
+def search(q: str = Query(..., min_length=1), limit: int = Query(15, ge=1, le=30)):
+    cookies_ready = load_cookies()
+    ydl_opts = get_base_ydl_opts(cookies_ready)
+    ydl_opts["extract_flat"] = True
+
+    query = f"ytsearch{limit}:{q}"
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(f"ytsearch{limit}:{q}", download=False)
-            entries = (info or {}).get("entries") or []
+            info = ydl.extract_info(query, download=False)
+            entries = info.get("entries", []) if info else []
             results = []
-            for idx, entry in enumerate(entries):
-                if not entry:
+            for item in entries:
+                if not item:
                     continue
-                vid_id = str(entry.get("id") or f"yt_{idx}")
-                title = str(entry.get("title") or "Unknown Title")
-                artist = str(entry.get("uploader") or entry.get("channel") or "Unknown Artist")
-                duration = int(entry.get("duration") or 0)
-                webpage_url = str(entry.get("url") or f"https://www.youtube.com/watch?v={vid_id}")
-                if not webpage_url.startswith("http"):
-                    webpage_url = f"https://www.youtube.com/watch?v={vid_id}"
+                vid = item.get("id")
+                if not vid:
+                    continue
+                thumbnails = item.get("thumbnails") or []
+                thumb_url = thumbnails[-1]["url"] if thumbnails else f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
                 results.append({
-                    "id": vid_id,
-                    "title": title,
-                    "artist": artist,
-                    "duration": duration,
-                    "url": webpage_url,
+                    "id": vid,
+                    "title": item.get("title", "Unknown Title"),
+                    "artist": item.get("uploader") or item.get("channel") or "Unknown Artist",
+                    "duration": item.get("duration") or 0,
+                    "thumbnail": thumb_url,
+                    "url": f"https://www.youtube.com/watch?v={vid}",
                 })
             return {"results": results}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Search error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.get("/stream")
-def stream(url: str = Query(..., min_length=5)):
-    last_err = None
-    for client_mode in ["tv_embedded", "ios", "android_vr", "mweb"]:
-        try:
-            ydl_opts = {
-                **build_ydl_opts(client_mode),
-                "format": "bestaudio[ext=m4a]/bestaudio/best",
-                "noplaylist": True,
+@app.get("/stream/{video_id}")
+def stream(video_id: str):
+    cookies_ready = load_cookies()
+    ydl_opts = get_base_ydl_opts(cookies_ready)
+    ydl_opts["format"] = "bestaudio/best"
+
+    url = f"https://www.youtube.com/watch?v={video_id}"
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            stream_url = info.get("url")
+            if not stream_url:
+                formats = info.get("formats") or []
+                audio_formats = [f for f in formats if f.get("acodec") != "none" and f.get("url")]
+                if audio_formats:
+                    stream_url = audio_formats[-1]["url"]
+            if not stream_url:
+                raise HTTPException(status_code=404, detail="Stream URL tidak ditemukan")
+            return {
+                "id": video_id,
+                "title": info.get("title"),
+                "stream_url": stream_url,
+                "ext": info.get("ext", "m4a"),
             }
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=False)
-                direct_url = (info or {}).get("url")
-                if not direct_url and (info or {}).get("formats"):
-                    audio_fmts = [f for f in info["formats"] if f.get("acodec") != "none" and f.get("url")]
-                    if audio_fmts:
-                        direct_url = audio_fmts[-1]["url"]
-                if direct_url:
-                    return JSONResponse({"stream_url": direct_url, "url": direct_url})
-        except Exception as e:
-            last_err = e
-
-    fb = fetch_via_piped_or_invidious(url)
-    if fb and fb.get("url"):
-        return JSONResponse({"stream_url": fb["url"], "url": fb["url"], "source": "fallback"})
-
-    raise HTTPException(status_code=500, detail=f"Stream resolve error: {last_err}")
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.get("/download")
-def download(url: str = Query(..., min_length=5)):
-    last_err = None
-    for client_mode in ["tv_embedded", "ios", "android_vr", "mweb"]:
-        out_template = os.path.join(DOWNLOAD_DIR, f"%(id)s_{client_mode}.%(ext)s")
-        try:
-            ydl_opts = {
-                **build_ydl_opts(client_mode),
-                "format": "bestaudio[ext=m4a]/bestaudio/best",
-                "outtmpl": out_template,
-                "noplaylist": True,
-            }
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=True)
-                prepared = ydl.prepare_filename(info)
-                file_path = prepared if os.path.exists(prepared) else None
-                if not file_path:
-                    vid_id = str((info or {}).get("id") or "")
-                    for fn in os.listdir(DOWNLOAD_DIR):
-                        if vid_id and fn.startswith(vid_id):
-                            file_path = os.path.join(DOWNLOAD_DIR, fn)
-                            break
-                if file_path and os.path.exists(file_path) and os.path.getsize(file_path) > 0:
-                    title = str((info or {}).get("title") or "audio").replace('"', "").replace("/", "_")
-                    ext = os.path.splitext(file_path)[1] or ".m4a"
-                    safe_name = f"{title[:70]}{ext}"
-                    media_type = "audio/mp4" if ext == ".m4a" else "application/octet-stream"
-                    return FileResponse(
-                        path=file_path,
-                        media_type=media_type,
-                        filename=safe_name,
-                        headers={"Content-Disposition": f'attachment; filename="{quote(safe_name)}"'},
-                    )
-        except Exception as e:
-            last_err = e
+@app.get("/download/{video_id}")
+def download(video_id: str):
+    cookies_ready = load_cookies()
+    temp_dir = tempfile.mkdtemp(prefix="pulsemusic_")
+    out_tmpl = os.path.join(temp_dir, "%(title)s.%(ext)s")
 
-    # Fallback: download directly from resolved Piped audio stream
-    fb = fetch_via_piped_or_invidious(url)
-    if fb and fb.get("url"):
-        try:
-            vid = extract_video_id(url) or "track"
-            ext = fb.get("ext") or ".m4a"
-            out_path = os.path.join(DOWNLOAD_DIR, f"{vid}_fb{ext}")
-            req = urllib.request.Request(fb["url"], headers={"User-Agent": "PulseMusicAPI/1.2"})
-            with urllib.request.urlopen(req, timeout=60) as resp, open(out_path, "wb") as out_f:
-                out_f.write(resp.read())
-            if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
-                safe_name = f"{str(fb.get('title') or vid)[:70]}{ext}"
-                media_type = "audio/mp4" if ext == ".m4a" else "audio/webm"
-                return FileResponse(
-                    path=out_path,
-                    media_type=media_type,
-                    filename=safe_name,
-                    headers={"Content-Disposition": f'attachment; filename="{quote(safe_name)}"'},
-                )
-        except Exception as fb_err:
-            last_err = fb_err
+    ydl_opts = get_base_ydl_opts(cookies_ready)
+    ydl_opts.update({
+        "format": "bestaudio[ext=m4a]/bestaudio/best",
+        "outtmpl": out_tmpl,
+        "noplaylist": True,
+    })
 
-    raise HTTPException(status_code=500, detail=f"Download error: {last_err}")
+    url = f"https://www.youtube.com/watch?v={video_id}"
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            downloaded_file = ydl.prepare_filename(info)
+            if not os.path.exists(downloaded_file):
+                files = os.listdir(temp_dir)
+                if not files:
+                    raise HTTPException(status_code=500, detail="File hasil unduhan tidak ditemukan")
+                downloaded_file = os.path.join(temp_dir, files[0])
+
+            filename = os.path.basename(downloaded_file)
+            return FileResponse(
+                path=downloaded_file,
+                filename=filename,
+                media_type="application/octet-stream",
+            )
+    except HTTPException:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise
+    except Exception as e:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise HTTPException(status_code=500, detail=str(e))
