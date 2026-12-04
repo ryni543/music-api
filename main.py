@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 import yt_dlp
 
-app = FastAPI(title="PulseMusic API", version="1.5")
+app = FastAPI(title="PulseMusic API", version="1.6")
 
 app.add_middleware(
     CORSMiddleware,
@@ -23,7 +23,6 @@ app.add_middleware(
 
 COOKIE_PATH = "/tmp/yt_cookies.txt"
 
-# Daftar instance Cobalt API publik (bisa ditambah lewat env COBALT_API_URLS dipisah koma)
 DEFAULT_COBALT_INSTANCES = [
     "https://api.cobalt.tools",
     "https://cobalt-api.kwiatekmiki.com",
@@ -136,10 +135,33 @@ def root():
     cookies_ready = load_cookies()
     return {
         "status": "ok",
-        "service": "PulseMusic API v1.5",
+        "service": "PulseMusic API v1.6",
         "cookies_loaded": cookies_ready,
         "cobalt_fallback": True,
     }
+
+
+@app.get("/formats")
+def list_formats(url: str | None = Query(default=None), video_id: str | None = Query(default=None)):
+    _, target_url = normalize_target(url=url, video_id=video_id)
+    cookies_ready = load_cookies()
+    ydl_opts = get_base_ydl_opts(cookies_ready)
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(target_url, download=False)
+            fmts = []
+            for f in info.get("formats") or []:
+                fmts.append({
+                    "format_id": f.get("format_id"),
+                    "ext": f.get("ext"),
+                    "acodec": f.get("acodec"),
+                    "vcodec": f.get("vcodec"),
+                    "abr": f.get("abr"),
+                    "format_note": f.get("format_note"),
+                })
+            return {"title": info.get("title"), "formats": fmts}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/search")
@@ -249,7 +271,6 @@ async def _perform_download(url: str | None = None, video_id: str | None = None)
     except Exception as e:
         ytdlp_error = str(e)
 
-    # Fallback otomatis ke Cobalt API (konversi MP3 320kbps) jika yt-dlp gagal
     try:
         cobalt_file = await download_via_cobalt(target_url, temp_dir, vid)
         filename = os.path.basename(cobalt_file)
