@@ -1,13 +1,16 @@
 import os
+import re
 import base64
 import tempfile
 import shutil
+from urllib.parse import urlparse, parse_qs
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 import yt_dlp
 
-app = FastAPI(title="PulseMusic API", version="1.3")
+app = FastAPI(title="PulseMusic API", version="1.4")
 
 app.add_middleware(
     CORSMiddleware,
@@ -50,12 +53,32 @@ def get_base_ydl_opts(cookies_ready: bool) -> dict:
     return opts
 
 
+def normalize_target(url: str | None = None, video_id: str | None = None) -> tuple[str, str]:
+    if url and url.strip():
+        raw = url.strip()
+        if re.fullmatch(r"[A-Za-z0-9_-]{11}", raw):
+            return raw, f"https://www.youtube.com/watch?v={raw}"
+        parsed = urlparse(raw)
+        vid = video_id
+        if not vid and "v" in parse_qs(parsed.query):
+            vid = parse_qs(parsed.query)["v"][0]
+        if not vid and parsed.netloc.endswith("youtu.be"):
+            vid = parsed.path.lstrip("/").split("/")[0]
+        return vid or "audio", raw
+
+    if video_id and video_id.strip():
+        vid = video_id.strip()
+        return vid, f"https://www.youtube.com/watch?v={vid}"
+
+    raise HTTPException(status_code=400, detail="Parameter url atau video_id wajib diisi")
+
+
 @app.get("/")
 def root():
     cookies_ready = load_cookies()
     return {
         "status": "ok",
-        "service": "PulseMusic API v1.3",
+        "service": "PulseMusic API v1.4",
         "cookies_loaded": cookies_ready,
     }
 
@@ -93,16 +116,15 @@ def search(q: str = Query(..., min_length=1), limit: int = Query(15, ge=1, le=30
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.get("/stream/{video_id}")
-def stream(video_id: str):
+def _resolve_stream(url: str | None = None, video_id: str | None = None):
+    vid, target_url = normalize_target(url=url, video_id=video_id)
     cookies_ready = load_cookies()
     ydl_opts = get_base_ydl_opts(cookies_ready)
     ydl_opts["format"] = "bestaudio/best"
 
-    url = f"https://www.youtube.com/watch?v={video_id}"
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
+            info = ydl.extract_info(target_url, download=False)
             stream_url = info.get("url")
             if not stream_url:
                 formats = info.get("formats") or []
@@ -112,7 +134,7 @@ def stream(video_id: str):
             if not stream_url:
                 raise HTTPException(status_code=404, detail="Stream URL tidak ditemukan")
             return {
-                "id": video_id,
+                "id": vid,
                 "title": info.get("title"),
                 "stream_url": stream_url,
                 "ext": info.get("ext", "m4a"),
@@ -123,8 +145,18 @@ def stream(video_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.get("/download/{video_id}")
-def download(video_id: str):
+@app.get("/stream")
+def stream_query(url: str | None = Query(default=None), video_id: str | None = Query(default=None)):
+    return _resolve_stream(url=url, video_id=video_id)
+
+
+@app.get("/stream/{video_id}")
+def stream_path(video_id: str):
+    return _resolve_stream(video_id=video_id)
+
+
+def _perform_download(url: str | None = None, video_id: str | None = None):
+    _, target_url = normalize_target(url=url, video_id=video_id)
     cookies_ready = load_cookies()
     temp_dir = tempfile.mkdtemp(prefix="pulsemusic_")
     out_tmpl = os.path.join(temp_dir, "%(title)s.%(ext)s")
@@ -136,10 +168,9 @@ def download(video_id: str):
         "noplaylist": True,
     })
 
-    url = f"https://www.youtube.com/watch?v={video_id}"
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
+            info = ydl.extract_info(target_url, download=True)
             downloaded_file = ydl.prepare_filename(info)
             if not os.path.exists(downloaded_file):
                 files = os.listdir(temp_dir)
@@ -152,6 +183,7 @@ def download(video_id: str):
                 path=downloaded_file,
                 filename=filename,
                 media_type="application/octet-stream",
+                background=BackgroundTask(shutil.rmtree, temp_dir, ignore_errors=True),
             )
     except HTTPException:
         shutil.rmtree(temp_dir, ignore_errors=True)
@@ -159,3 +191,13 @@ def download(video_id: str):
     except Exception as e:
         shutil.rmtree(temp_dir, ignore_errors=True)
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/download")
+def download_query(url: str | None = Query(default=None), video_id: str | None = Query(default=None)):
+    return _perform_download(url=url, video_id=video_id)
+
+
+@app.get("/download/{video_id}")
+def download_path(video_id: str):
+    return _perform_download(video_id=video_id)
