@@ -5,13 +5,13 @@ import tempfile
 import shutil
 from urllib.parse import urlparse, parse_qs
 import httpx
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from starlette.background import BackgroundTask
 import yt_dlp
 
-app = FastAPI(title="PulseMusic API", version="1.6")
+app = FastAPI(title="PulseMusic API", version="1.7")
 
 app.add_middleware(
     CORSMiddleware,
@@ -27,6 +27,13 @@ DEFAULT_COBALT_INSTANCES = [
     "https://api.cobalt.tools",
     "https://cobalt-api.kwiatekmiki.com",
     "https://cobalt-backend.canine.tools",
+]
+
+CLIENT_PRESETS = [
+    ["tv_embedded", "web_embedded", "mweb"],
+    ["android", "ios"],
+    ["web", "mweb"],
+    None,
 ]
 
 
@@ -52,15 +59,21 @@ def load_cookies() -> bool:
         return False
 
 
-def get_base_ydl_opts(cookies_ready: bool) -> dict:
+def get_base_ydl_opts(use_cookies: bool, clients: list[str] | None = None) -> dict:
     opts = {
         "quiet": True,
         "no_warnings": True,
         "nocheckcertificate": True,
         "geo_bypass": True,
     }
-    if cookies_ready and os.path.exists(COOKIE_PATH):
+    if use_cookies and os.path.exists(COOKIE_PATH):
         opts["cookiefile"] = COOKIE_PATH
+    if clients:
+        opts["extractor_args"] = {
+            "youtube": {
+                "player_client": clients,
+            }
+        }
     return opts
 
 
@@ -82,6 +95,28 @@ def normalize_target(url: str | None = None, video_id: str | None = None) -> tup
         return vid, f"https://www.youtube.com/watch?v={vid}"
 
     raise HTTPException(status_code=400, detail="Parameter url atau video_id wajib diisi")
+
+
+def extract_with_fallback_clients(target_url: str, cookies_ready: bool, extra_opts: dict | None = None, download: bool = False):
+    attempts = []
+    cookie_modes = [True, False] if cookies_ready else [False]
+    last_err = None
+
+    for use_cookie in cookie_modes:
+        for clients in CLIENT_PRESETS:
+            ydl_opts = get_base_ydl_opts(use_cookie, clients)
+            if extra_opts:
+                ydl_opts.update(extra_opts)
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(target_url, download=download)
+                    if info:
+                        return info, ydl
+            except Exception as e:
+                last_err = e
+                attempts.append(f"cookie={use_cookie},clients={clients}: {str(e)[:120]}")
+
+    raise RuntimeError(f"{last_err} | attempts={attempts[:4]}")
 
 
 async def download_via_cobalt(target_url: str, temp_dir: str, fallback_name: str) -> str:
@@ -135,31 +170,33 @@ def root():
     cookies_ready = load_cookies()
     return {
         "status": "ok",
-        "service": "PulseMusic API v1.6",
+        "service": "PulseMusic API v1.7",
         "cookies_loaded": cookies_ready,
-        "cobalt_fallback": True,
+        "multi_client_fallback": True,
     }
 
 
 @app.get("/formats")
-def list_formats(url: str | None = Query(default=None), video_id: str | None = Query(default=None)):
+def list_formats(
+    url: str | None = Query(default=None),
+    video_id: str | None = Query(default=None),
+    no_cookie: int = Query(default=0),
+):
     _, target_url = normalize_target(url=url, video_id=video_id)
-    cookies_ready = load_cookies()
-    ydl_opts = get_base_ydl_opts(cookies_ready)
+    cookies_ready = False if no_cookie == 1 else load_cookies()
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(target_url, download=False)
-            fmts = []
-            for f in info.get("formats") or []:
-                fmts.append({
-                    "format_id": f.get("format_id"),
-                    "ext": f.get("ext"),
-                    "acodec": f.get("acodec"),
-                    "vcodec": f.get("vcodec"),
-                    "abr": f.get("abr"),
-                    "format_note": f.get("format_note"),
-                })
-            return {"title": info.get("title"), "formats": fmts}
+        info, _ = extract_with_fallback_clients(target_url, cookies_ready, download=False)
+        fmts = []
+        for f in info.get("formats") or []:
+            fmts.append({
+                "format_id": f.get("format_id"),
+                "ext": f.get("ext"),
+                "acodec": f.get("acodec"),
+                "vcodec": f.get("vcodec"),
+                "abr": f.get("abr"),
+                "format_note": f.get("format_note"),
+            })
+        return {"title": info.get("title"), "formats": fmts}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -167,7 +204,7 @@ def list_formats(url: str | None = Query(default=None), video_id: str | None = Q
 @app.get("/search")
 def search(q: str = Query(..., min_length=1), limit: int = Query(15, ge=1, le=30)):
     cookies_ready = load_cookies()
-    ydl_opts = get_base_ydl_opts(cookies_ready)
+    ydl_opts = get_base_ydl_opts(cookies_ready, ["web", "mweb"])
     ydl_opts["extract_flat"] = True
 
     query = f"ytsearch{limit}:{q}"
@@ -197,29 +234,81 @@ def search(q: str = Query(..., min_length=1), limit: int = Query(15, ge=1, le=30
         raise HTTPException(status_code=500, detail=str(e))
 
 
-def _resolve_stream(url: str | None = None, video_id: str | None = None):
+def _pick_audio_stream_url(info: dict) -> tuple[str | None, str]:
+    formats = info.get("formats") or []
+    audio_only = [
+        f for f in formats
+        if f.get("acodec") not in (None, "none")
+        and f.get("vcodec") in (None, "none")
+        and f.get("url")
+    ]
+    if audio_only:
+        audio_only.sort(key=lambda x: (x.get("ext") == "m4a", x.get("abr") or 0))
+        chosen = audio_only[-1]
+        return chosen["url"], chosen.get("ext") or "m4a"
+
+    any_audio = [
+        f for f in formats
+        if f.get("acodec") not in (None, "none") and f.get("url")
+    ]
+    if any_audio:
+        any_audio.sort(key=lambda x: x.get("abr") or 0)
+        chosen = any_audio[-1]
+        return chosen["url"], chosen.get("ext") or "mp4"
+
+    direct = info.get("url")
+    if direct:
+        return direct, info.get("ext") or "m4a"
+    return None, "m4a"
+
+
+async def _proxy_or_redirect_stream(url: str | None = None, video_id: str | None = None, mode: str = "proxy"):
     vid, target_url = normalize_target(url=url, video_id=video_id)
     cookies_ready = load_cookies()
-    ydl_opts = get_base_ydl_opts(cookies_ready)
-    ydl_opts["format"] = "ba/b"
 
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(target_url, download=False)
-            stream_url = info.get("url")
-            if not stream_url:
-                formats = info.get("formats") or []
-                audio_formats = [f for f in formats if f.get("acodec") != "none" and f.get("url")]
-                if audio_formats:
-                    stream_url = audio_formats[-1]["url"]
-            if not stream_url:
-                raise HTTPException(status_code=404, detail="Stream URL tidak ditemukan")
+        info, _ = extract_with_fallback_clients(
+            target_url,
+            cookies_ready,
+            extra_opts={"format": "ba/b"},
+            download=False,
+        )
+        stream_url, ext = _pick_audio_stream_url(info)
+        if not stream_url:
+            raise HTTPException(status_code=404, detail="Stream URL tidak ditemukan")
+
+        if mode == "json":
             return {
                 "id": vid,
                 "title": info.get("title"),
                 "stream_url": stream_url,
-                "ext": info.get("ext", "m4a"),
+                "ext": ext,
             }
+        if mode == "redirect":
+            return RedirectResponse(url=stream_url, status_code=302)
+
+        # Default: proxy audio bytes directly so ExoPlayer doesn't fail on IP-locked googlevideo URLs
+        http_headers = info.get("http_headers") or {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
+        }
+        mime_map = {
+            "m4a": "audio/mp4",
+            "mp4": "audio/mp4",
+            "webm": "audio/webm",
+            "opus": "audio/ogg",
+            "ogg": "audio/ogg",
+            "mp3": "audio/mpeg",
+        }
+        media_type = mime_map.get(ext.lower(), "audio/mp4")
+
+        async def iter_audio():
+            async with httpx.AsyncClient(timeout=None, follow_redirects=True) as client:
+                async with client.stream("GET", stream_url, headers=http_headers) as resp:
+                    resp.raise_for_status()
+                    async for chunk in resp.aiter_bytes(chunk_size=65536):
+                        yield chunk
+
+        return StreamingResponse(iter_audio(), media_type=media_type)
     except HTTPException:
         raise
     except Exception as e:
@@ -227,13 +316,17 @@ def _resolve_stream(url: str | None = None, video_id: str | None = None):
 
 
 @app.get("/stream")
-def stream_query(url: str | None = Query(default=None), video_id: str | None = Query(default=None)):
-    return _resolve_stream(url=url, video_id=video_id)
+async def stream_query(
+    url: str | None = Query(default=None),
+    video_id: str | None = Query(default=None),
+    mode: str = Query(default="proxy"),
+):
+    return await _proxy_or_redirect_stream(url=url, video_id=video_id, mode=mode)
 
 
 @app.get("/stream/{video_id}")
-def stream_path(video_id: str):
-    return _resolve_stream(video_id=video_id)
+async def stream_path(video_id: str, mode: str = Query(default="proxy")):
+    return await _proxy_or_redirect_stream(video_id=video_id, mode=mode)
 
 
 async def _perform_download(url: str | None = None, video_id: str | None = None):
@@ -242,32 +335,33 @@ async def _perform_download(url: str | None = None, video_id: str | None = None)
     temp_dir = tempfile.mkdtemp(prefix="pulsemusic_")
     out_tmpl = os.path.join(temp_dir, "%(title)s.%(ext)s")
 
-    ydl_opts = get_base_ydl_opts(cookies_ready)
-    ydl_opts.update({
-        "format": "ba/b",
-        "outtmpl": out_tmpl,
-        "noplaylist": True,
-    })
-
     ytdlp_error = None
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(target_url, download=True)
-            downloaded_file = ydl.prepare_filename(info)
-            if not os.path.exists(downloaded_file):
-                files = os.listdir(temp_dir)
-                if files:
-                    downloaded_file = os.path.join(temp_dir, files[0])
+        info, ydl = extract_with_fallback_clients(
+            target_url,
+            cookies_ready,
+            extra_opts={
+                "format": "ba/b",
+                "outtmpl": out_tmpl,
+                "noplaylist": True,
+            },
+            download=True,
+        )
+        downloaded_file = ydl.prepare_filename(info)
+        if not os.path.exists(downloaded_file):
+            files = os.listdir(temp_dir)
+            if files:
+                downloaded_file = os.path.join(temp_dir, files[0])
 
-            if os.path.exists(downloaded_file) and os.path.getsize(downloaded_file) > 0:
-                filename = os.path.basename(downloaded_file)
-                return FileResponse(
-                    path=downloaded_file,
-                    filename=filename,
-                    media_type="application/octet-stream",
-                    background=BackgroundTask(shutil.rmtree, temp_dir, ignore_errors=True),
-                )
-            ytdlp_error = "File yt-dlp kosong"
+        if os.path.exists(downloaded_file) and os.path.getsize(downloaded_file) > 0:
+            filename = os.path.basename(downloaded_file)
+            return FileResponse(
+                path=downloaded_file,
+                filename=filename,
+                media_type="application/octet-stream",
+                background=BackgroundTask(shutil.rmtree, temp_dir, ignore_errors=True),
+            )
+        ytdlp_error = "File yt-dlp kosong"
     except Exception as e:
         ytdlp_error = str(e)
 
